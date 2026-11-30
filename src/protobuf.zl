@@ -42,6 +42,22 @@ struct Proto {
     // presence; decode a field without `always` cannot tell "set to 0"
     // from "absent", exactly as proto3).
     always bool = false
+
+    // Number is the field number on the wire.
+    func Number() int {
+        return this.n
+    }
+
+    // WireType is the `type` override of the field ("" when the Zell kind
+    // decides it).
+    func WireType() string {
+        return this.type
+    }
+
+    // Always reports whether the field is written at its zero value too.
+    func Always() bool {
+        return this.always
+    }
 }
 
 // ---- varints ---------------------------------------------------------------
