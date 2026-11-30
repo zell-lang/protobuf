@@ -1,0 +1,617 @@
+// protobuf: the Protocol Buffers wire format, and Encode/Decode of structs
+// through compile-time reflection (each instance is straight-line code for
+// its type, no run-time field lookup).
+//
+// The wire shape of a field comes from its Zell type, like a proto3
+// generator would map it:
+//
+//	int, int32, int64         varint (negative values are 10 bytes)
+//	uint, uint32, uint64      varint
+//	float32                   fixed 4 bytes (protobuf `float`)
+//	float                     fixed 8 bytes (protobuf `double`)
+//	bool                      varint 0/1
+//	string                    length-delimited
+//	struct                    length-delimited message
+//	enum                      varint
+//	[]T                       repeated: one entry per element (packed is
+//	                          accepted on decode)
+//	map[K]V                   repeated entry message {1: key, 2: value}
+//
+// A field's number comes from its tag; `type` overrides the wire type:
+//
+//	@Proto(1)                   int32 a = 1;
+//	@Proto(2, type: "sint64")   sint64 b = 2;   (zigzag)
+//	@Proto(3, type: "fixed64")  fixed64 c = 3;
+//	@Proto(4, type: "bytes")    bytes d = 4;    ([]byte)
+//	@Proto(5, always: true)     optional int32 e = 5;  (written at 0 too)
+//
+// Zero values are not written (proto3), a nested message with an empty body
+// is not either unless `always`; unknown fields are skipped on decode.
+namespace protobuf
+
+// The number and the wire type of one field.
+@attribute(targets: [reflect.Target.Field])
+struct Proto {
+    // Number of the field in the message (1..536870911).
+    n int
+    // Wire type override: "sint32", "sint64" (zigzag varint), "fixed32",
+    // "fixed64", "sfixed32", "sfixed64", "float", "double", "bytes"
+    // ([]byte as length-delimited). "" takes it from the Zell type.
+    type string = ""
+    // Always writes the field, even at its zero value (proto3 `optional`
+    // presence; decode a field without `always` cannot tell "set to 0"
+    // from "absent", exactly as proto3).
+    always bool = false
+}
+
+// ---- varints ---------------------------------------------------------------
+
+// AppendVarint appends the varint encoding of v to out.
+func AppendVarint(out []byte, v uint) []byte {
+    for v >= 128 {
+        out = append(out, byte(v & 127) | 128)
+        v = v >> 7
+    }
+    return append(out, byte(v))
+}
+
+// ReadVarint reads a varint at *pos.
+func ReadVarint(b []byte, pos *int) uint! {
+    var v uint = 0
+    var shift = 0
+    var i = *pos
+    for shift < 64 {
+        if i >= len(b) {
+            return error("protobuf: unexpected end of data in a varint")
+        }
+        var c = b[i]
+        i += 1
+        v = v | (uint(c & 127) << shift)
+        shift += 7
+        if c < 128 {
+            *pos = i
+            return v
+        }
+    }
+    return error("protobuf: varint longer than 10 bytes")
+}
+
+// Zigzag encodes a signed value so that small negatives stay short
+// (sint32/sint64).
+func Zigzag(v int) uint {
+    return uint((v << 1) ^ (v >> 63))
+}
+
+// Unzigzag is the inverse of Zigzag.
+func Unzigzag(u uint) int {
+    return int(u >> 1) ^ -int(u & 1)
+}
+
+// ---- wire types --------------------------------------------------------------
+
+func appendTag(out []byte, tag int, wt int) []byte {
+    return AppendVarint(out, uint(tag << 3 | wt))
+}
+
+func appendFixed32(out []byte, v uint32) []byte {
+    out = append(out, byte(v))
+    out = append(out, byte(v >> 8))
+    out = append(out, byte(v >> 16))
+    return append(out, byte(v >> 24))
+}
+
+func appendFixed64(out []byte, v uint) []byte {
+    var i = 0
+    for i < 8 {
+        out = append(out, byte(v>>uint(i * 8)))
+        i += 1
+    }
+    return out
+}
+
+func readFixed32(b []byte, pos *int) uint32! {
+    if *pos + 4 > len(b) {
+        return error("protobuf: unexpected end of data in fixed32")
+    }
+    var v = uint32(b[*pos]) | uint32(b[*pos + 1]) << 8 | uint32(b[*pos + 2]) << 16 | uint32(b[*pos + 3]) << 24
+    *pos = *pos + 4
+    return v
+}
+
+func readFixed64(b []byte, pos *int) uint! {
+    if *pos + 8 > len(b) {
+        return error("protobuf: unexpected end of data in fixed64")
+    }
+    var v uint = 0
+    var i = 0
+    for i < 8 {
+        v = v | uint(b[*pos + i]) << uint(i * 8)
+        i += 1
+    }
+    *pos = *pos + 8
+    return v
+}
+
+func appendLen(out []byte, body []byte) []byte {
+    out = AppendVarint(out, uint(len(body)))
+    return append(out, body...)
+}
+
+// ---- encoding ----------------------------------------------------------------
+
+// Encode returns the wire encoding of the message v.
+func Encode<T>(v T) []byte {
+    var out []byte = []
+    return appendMessageBody(out, v)
+}
+
+// appendMessageBody appends the fields of the message v (no length prefix).
+func appendMessageBody<T>(out []byte, v T) []byte {
+    if reflect.TypeOf<T>().Kind != reflect.Kind.Struct {
+        reflect.Error("protobuf.Encode<" + reflect.TypeOf<T>().Name + ">: a message is a struct")
+    }
+    for f in reflect.Fields<T>() {
+        var att = f.Attribute<Proto>()
+        if att == nil {
+            continue
+        }
+        if att.n < 1 || att.n > 536870911 {
+            reflect.Error("protobuf: field " + reflect.TypeOf<T>().Name + "." + f.Name + " has an invalid number")
+        }
+        out = appendValue(out, att.n, att, f.Get(v))
+    }
+    return out
+}
+
+// appendValue appends one field of the message. The kind comparisons are
+// inline (not through a variable): the unroller folds them per
+// instantiation and checks each branch for its concrete type only.
+func appendValue<F>(out []byte, tag int, att *Proto, v F) []byte {
+    if reflect.TypeOf<F>().Kind == reflect.Kind.String {
+        if len(v) == 0 && !att.always {
+            return out
+        }
+        out = appendTag(out, tag, 2)
+        return appendLen(out, strings.Bytes(v))
+    } else if reflect.TypeOf<F>().Kind == reflect.Kind.Struct {
+        var body []byte = []
+        body = appendMessageBody(body, v)
+        if len(body) == 0 && !att.always {
+            return out
+        }
+        out = appendTag(out, tag, 2)
+        return appendLen(out, body)
+    } else if reflect.TypeOf<F>().Kind == reflect.Kind.Slice {
+        return appendSlice(out, tag, att, v)
+    } else if reflect.TypeOf<F>().Kind == reflect.Kind.Map {
+        return appendMap(out, tag, v)
+    } else if reflect.TypeOf<F>().Kind == reflect.Kind.Bool {
+        if !v && !att.always {
+            return out
+        }
+        out = appendTag(out, tag, 0)
+        if v {
+            return AppendVarint(out, 1)
+        }
+        return AppendVarint(out, 0)
+    } else if reflect.TypeOf<F>().Kind == reflect.Kind.Float32 {
+        if float(v) == 0 && !att.always {
+            return out
+        }
+        out = appendTag(out, tag, 5)
+        return appendFixed32(out, math.Float32bits(v))
+    } else if reflect.TypeOf<F>().Kind == reflect.Kind.Float {
+        if v == 0 && !att.always {
+            return out
+        }
+        out = appendTag(out, tag, 1)
+        return appendFixed64(out, math.Float64bits(v))
+    }
+    return appendInt(out, tag, att, v)
+}
+
+// appendInt appends a signed or unsigned integer field (varint, zigzag or
+// fixed per att.type). The kind condition is a plain kind chain so that the
+// branch folds per instantiation and the conversion below is concrete.
+func appendInt<F>(out []byte, tag int, att *Proto, v F) []byte {
+    if reflect.TypeOf<F>().Kind == reflect.Kind.Uint8 || reflect.TypeOf<F>().Kind == reflect.Kind.Uint16 ||
+        reflect.TypeOf<F>().Kind == reflect.Kind.Uint32 || reflect.TypeOf<F>().Kind == reflect.Kind.Uint {
+        return appendUintField(out, tag, att, uint(v))
+    } else if reflect.TypeOf<F>().Kind == reflect.Kind.Int || reflect.TypeOf<F>().Kind == reflect.Kind.Int8 ||
+        reflect.TypeOf<F>().Kind == reflect.Kind.Int16 || reflect.TypeOf<F>().Kind == reflect.Kind.Int32 ||
+        reflect.TypeOf<F>().Kind == reflect.Kind.Char || reflect.TypeOf<F>().Kind == reflect.Kind.Enum {
+        return appendSignedField(out, tag, att, int(v))
+    }
+    reflect.Error("protobuf: cannot encode type " + reflect.TypeOf<F>().Name + " as an integer")
+    return out
+}
+
+// appendUintField appends an unsigned integer (varint by default).
+func appendUintField(out []byte, tag int, att *Proto, x uint) []byte {
+    switch att.type {
+        case "sint32", "sint64":
+            if x == 0 && !att.always {
+                return out
+            }
+            out = appendTag(out, tag, 0)
+            return AppendVarint(out, Zigzag(int(x)))
+        case "fixed32", "sfixed32":
+            if x == 0 && !att.always {
+                return out
+            }
+            out = appendTag(out, tag, 5)
+            return appendFixed32(out, uint32(x))
+        case "fixed64", "sfixed64":
+            if x == 0 && !att.always {
+                return out
+            }
+            out = appendTag(out, tag, 1)
+            return appendFixed64(out, x)
+    }
+    if x == 0 && !att.always {
+        return out
+    }
+    out = appendTag(out, tag, 0)
+    return AppendVarint(out, x)
+}
+
+// appendSignedField appends a signed integer; the varint sign extends it to
+// 64 bits, as proto int32/int64.
+func appendSignedField(out []byte, tag int, att *Proto, x int) []byte {
+    switch att.type {
+        case "sint32", "sint64":
+            if x == 0 && !att.always {
+                return out
+            }
+            out = appendTag(out, tag, 0)
+            return AppendVarint(out, Zigzag(x))
+        case "fixed32", "sfixed32":
+            var v32 = int32(x)
+            if v32 == 0 && !att.always {
+                return out
+            }
+            out = appendTag(out, tag, 5)
+            return appendFixed32(out, uint32(v32))
+        case "fixed64", "sfixed64":
+            if x == 0 && !att.always {
+                return out
+            }
+            out = appendTag(out, tag, 1)
+            return appendFixed64(out, uint(x))
+    }
+    if x == 0 && !att.always {
+        return out
+    }
+    out = appendTag(out, tag, 0)
+    return AppendVarint(out, uint(x))
+}
+
+// appendSlice appends a repeated field: one entry per element (packed bytes
+// are accepted on decode, not produced).
+func appendSlice<E>(out []byte, tag int, att *Proto, s []E) []byte {
+    if reflect.TypeOf<E>().Kind == reflect.Kind.Uint8 {
+        if att.type == "bytes" {
+            if len(s) == 0 && !att.always {
+                return out
+            }
+            var body []byte = []
+            for x in s {
+                body = append(body, x)
+            }
+            out = appendTag(out, tag, 2)
+            return appendLen(out, body)
+        }
+    }
+    for x in s {
+        out = appendValue(out, tag, att, x)
+    }
+    return out
+}
+
+// One key/value pair of a map field (the entry message of proto3 maps).
+struct mapEntry<K: Comparable, V> {
+    @Proto(1) Key   K
+    @Proto(2) Value V
+}
+
+// appendMap appends a map field as repeated entry messages {1: key, 2: value}.
+func appendMap<K: Comparable, V>(out []byte, tag int, m map[K]V) []byte {
+    for k, v in m {
+        var body []byte = []
+        body = appendMessageBody(body, mapEntry<K, V>{Key: k, Value: v})
+        out = appendTag(out, tag, 2)
+        out = appendLen(out, body)
+    }
+    return out
+}
+
+// ---- decoding ----------------------------------------------------------------
+
+// Decode reads a message of type T from b.
+func Decode<T>(b []byte) T! {
+    var out T
+    var pos = 0
+    decodeMessageBody(b, &pos, len(b), &out)?
+    return out
+}
+
+// decodeMessageBody reads fields up to end (or the end of a region for a
+// nested message) into out.
+func decodeMessageBody<T>(b []byte, pos *int, end int, out *T) void! {
+    if reflect.TypeOf<T>().Kind != reflect.Kind.Struct {
+        reflect.Error("protobuf.Decode<" + reflect.TypeOf<T>().Name + ">: a message is a struct")
+    }
+    for *pos < end {
+        var key = ReadVarint(b, pos)?
+        var tag = int(key >> 3)
+        var wt = int(key & 7)
+        if tag < 1 {
+            return error("protobuf: field number 0")
+        }
+        // f.Attribute<Proto>(), f.Get and f.Set are resolved per field by
+        // the unroller, so every comparison below is a constant.
+        var matched = false
+        for f in reflect.Fields<T>() {
+            var att = f.Attribute<Proto>()
+            if att == nil || att.n != tag {
+                continue
+            }
+            decodeValue(b, pos, end, wt, &f.Get(*out), att)?
+            matched = true
+            break
+        }
+        if !matched {
+            skipField(b, pos, end, wt)?
+        }
+    }
+    return
+}
+
+// decodeValue reads one field value at *pos into dst.
+func decodeValue<T>(b []byte, pos *int, end int, wt int, dst *T, att *Proto) void! {
+    if reflect.TypeOf<T>().Kind == reflect.Kind.String {
+        if wt != 2 {
+            return error("protobuf: a string field has wire type 2")
+        }
+        var n = int(ReadVarint(b, pos)?)
+        if *pos + n > end {
+            return error("protobuf: unexpected end of data in a string")
+        }
+        *dst = strings.FromBytes(b[*pos..*pos + n])
+        *pos = *pos + n
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Struct {
+        if wt != 2 {
+            return error("protobuf: a message field has wire type 2")
+        }
+        var n = int(ReadVarint(b, pos)?)
+        if *pos + n > end {
+            return error("protobuf: unexpected end of data in a message")
+        }
+        var stop = *pos + n
+        decodeMessageBody(b, pos, stop, dst)?
+        *pos = stop
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Slice {
+        decodeSlice(b, pos, end, wt, dst, att)?
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Map {
+        decodeMap(b, pos, end, wt, dst)?
+        return
+    }
+    decodeScalar(b, pos, wt, dst, att)?
+    return
+}
+
+// decodeScalar reads one scalar or enum value (not length-delimited). The
+// kind is the first condition, so each branch is folded and its conversion
+// is concrete; the bytes are read into int64/uint by the helpers below.
+func decodeScalar<T>(b []byte, pos *int, wt int, dst *T, att *Proto) void! {
+    if reflect.TypeOf<T>().Kind == reflect.Kind.Bool {
+        if wt != 0 {
+            return error("protobuf: a bool field has wire type 0")
+        }
+        *dst = ReadVarint(b, pos)? != 0
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Float32 {
+        if wt != 5 {
+            return error("protobuf: a float field has wire type 5")
+        }
+        *dst = math.Float32frombits(readFixed32(b, pos)?)
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Float {
+        if wt != 1 {
+            return error("protobuf: a double field has wire type 1")
+        }
+        *dst = math.Float64frombits(readFixed64(b, pos)?)
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Int {
+        var y = decodeSigned(b, pos, wt, att)?
+        *dst = int(y)
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Int8 {
+        var y = decodeSigned(b, pos, wt, att)?
+        *dst = int8(y)
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Int16 {
+        var y = decodeSigned(b, pos, wt, att)?
+        *dst = int16(y)
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Int32 {
+        var y = decodeSigned(b, pos, wt, att)?
+        *dst = int32(y)
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Char {
+        var y = decodeSigned(b, pos, wt, att)?
+        *dst = char(int32(y))
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Uint {
+        var y = decodeUnsigned(b, pos, wt, att)?
+        *dst = uint(y)
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Uint8 {
+        var y = decodeUnsigned(b, pos, wt, att)?
+        *dst = uint8(y)
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Uint16 {
+        var y = decodeUnsigned(b, pos, wt, att)?
+        *dst = uint16(y)
+        return
+    } else if reflect.TypeOf<T>().Kind == reflect.Kind.Uint32 {
+        var y = decodeUnsigned(b, pos, wt, att)?
+        *dst = uint32(y)
+        return
+    }
+    reflect.Error("protobuf: cannot decode an integer into " + reflect.TypeOf<T>().Name)
+    return
+}
+
+// decodeSigned reads a signed integer field by its wire type (varint,
+// zigzag or fixed).
+func decodeSigned(b []byte, pos *int, wt int, att *Proto) int64! {
+    switch att.type {
+        case "sint32", "sint64":
+            if wt != 0 {
+                return error("protobuf: a sint field has wire type 0")
+            }
+            return int64(Unzigzag(ReadVarint(b, pos)?))
+        case "fixed32", "sfixed32":
+            if wt != 5 {
+                return error("protobuf: a fixed32 field has wire type 5")
+            }
+            return int64(int32(readFixed32(b, pos)?))
+        case "fixed64", "sfixed64":
+            if wt != 1 {
+                return error("protobuf: a fixed64 field has wire type 1")
+            }
+            return int64(readFixed64(b, pos)?)
+    }
+    if wt != 0 {
+        return error("protobuf: an integer field has wire type 0")
+    }
+    return int64(ReadVarint(b, pos)?)
+}
+
+// decodeUnsigned reads an unsigned integer field by its wire type.
+func decodeUnsigned(b []byte, pos *int, wt int, att *Proto) uint! {
+    switch att.type {
+        case "fixed32", "sfixed32":
+            if wt != 5 {
+                return error("protobuf: a fixed32 field has wire type 5")
+            }
+            return uint(readFixed32(b, pos)?)
+        case "fixed64", "sfixed64":
+            if wt != 1 {
+                return error("protobuf: a fixed64 field has wire type 1")
+            }
+            return readFixed64(b, pos)?
+    }
+    if wt != 0 {
+        return error("protobuf: an integer field has wire type 0")
+    }
+    return ReadVarint(b, pos)?
+}
+
+// decodeSlice reads a repeated field: single-tag entries or, for numeric
+// elements, packed bytes (wire type 2). The kind condition on E comes first
+// so the bytes branch is folded per instantiation.
+func decodeSlice<E>(b []byte, pos *int, end int, wt int, dst *[]E, att *Proto) void! {
+    if reflect.TypeOf<E>().Kind == reflect.Kind.Uint8 {
+        if att.type == "bytes" {
+            if wt != 2 {
+                return error("protobuf: a bytes field has wire type 2")
+            }
+            var n = int(ReadVarint(b, pos)?)
+            if *pos + n > end {
+                return error("protobuf: unexpected end of data in a bytes field")
+            }
+            var out []E = []
+            for i in 0..n {
+                out = append(out, b[*pos + i])
+            }
+            *dst = out
+            *pos = *pos + n
+            return
+        }
+    }
+    // A packed run has no tags, so it only makes sense for varint kinds;
+    // the condition is a pure kind chain so decodeScalar below is only
+    // instantiated for them.
+    if reflect.TypeOf<E>().Kind == reflect.Kind.Int || reflect.TypeOf<E>().Kind == reflect.Kind.Int8 ||
+        reflect.TypeOf<E>().Kind == reflect.Kind.Int16 || reflect.TypeOf<E>().Kind == reflect.Kind.Int32 ||
+        reflect.TypeOf<E>().Kind == reflect.Kind.Char || reflect.TypeOf<E>().Kind == reflect.Kind.Uint ||
+        reflect.TypeOf<E>().Kind == reflect.Kind.Uint16 || reflect.TypeOf<E>().Kind == reflect.Kind.Uint32 ||
+        reflect.TypeOf<E>().Kind == reflect.Kind.Bool || reflect.TypeOf<E>().Kind == reflect.Kind.Enum {
+        if wt == 2 {
+            var n = int(ReadVarint(b, pos)?)
+            if *pos + n > end {
+                return error("protobuf: unexpected end of data in a packed field")
+            }
+            var stop = *pos + n
+            var out = *dst
+            for *pos < stop {
+                var one E
+                var oneAtt = *att
+                oneAtt.type = ""
+                decodeScalar(b, pos, 0, &one, &oneAtt)?
+                out = append(out, one)
+            }
+            *dst = out
+            *pos = stop
+            return
+        }
+    }
+    var one E
+    decodeValue(b, pos, end, wt, &one, att)?
+    var out = *dst
+    out = append(out, one)
+    *dst = out
+    return
+}
+
+// decodeMap reads a map entry message {1: key, 2: value}.
+func decodeMap<K: Comparable, V>(b []byte, pos *int, end int, wt int, dst *map[K]V) void! {
+    if wt != 2 {
+        return error("protobuf: a map field has wire type 2")
+    }
+    var n = int(ReadVarint(b, pos)?)
+    if *pos + n > end {
+        return error("protobuf: unexpected end of data in a map entry")
+    }
+    var stop = *pos + n
+    var e mapEntry<K, V>
+    decodeMessageBody(b, pos, stop, &e)?
+    *pos = stop
+    if *dst == nil {
+        *dst = map[K]V{}
+    }
+    var m = *dst
+    m[e.Key] = e.Value
+    *dst = m
+    return
+}
+
+// ---- skipping ------------------------------------------------------------------
+
+// skipField skips a field of wire type wt that is not in the struct.
+func skipField(b []byte, pos *int, end int, wt int) void! {
+    switch wt {
+        case 0:
+            _ = ReadVarint(b, pos)?
+            return
+        case 1:
+            _ = readFixed64(b, pos)?
+            return
+        case 5:
+            _ = readFixed32(b, pos)?
+            return
+        case 2:
+            var n = int(ReadVarint(b, pos)?)
+            if *pos + n > end {
+                return error("protobuf: unexpected end of data in a skipped field")
+            }
+            *pos = *pos + n
+            return
+    }
+    return error("protobuf: unsupported wire type " + strconv.Itoa(wt))
+}

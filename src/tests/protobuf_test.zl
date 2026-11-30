@@ -1,0 +1,174 @@
+// Wire format against the bytes of the protobuf encoding spec, then
+// round trips through Decode.
+namespace protobuf
+
+import io
+
+struct Test1 {
+    @Proto(1) A int32
+}
+
+struct Test2 {
+    @Proto(1) A int32
+    @Proto(2) B string
+}
+
+struct Nested {
+    @Proto(1) Sub Test1
+}
+
+struct Types {
+    @Proto(1) F float
+    @Proto(2) G float32
+    @Proto(3) B bool
+    @Proto(4, type: "sint64") S int
+    @Proto(5, type: "fixed32") X uint32
+    @Proto(6, type: "fixed64") Y uint64
+}
+
+struct Reps {
+    @Proto(1) Ints  []int32
+    @Proto(2) Names []string
+    @Proto(3) Subs  []Test1
+    @Proto(4) M     map[string]int32
+    @Proto(5, type: "bytes") Data []byte
+}
+
+enum Color {
+    Red
+    Green
+    Blue
+}
+
+struct Painted {
+    @Proto(1) C Color
+}
+
+// The classic examples of the encoding docs: int32 150 is 08 96 01,
+// string "testing" is 12 07 ...
+func ExampleEncodeGolden() {
+    println(encoding.hex.Encode(Encode(Test1{A: 150})))
+    println(encoding.hex.Encode(Encode(Test2{A: 150, B: "testing"})))
+    // a negative int32 sign-extends to 64 bits (10 bytes)
+    println(encoding.hex.Encode(Encode(Test1{A: -1})))
+    // zero values are not written (proto3), `always` writes them
+    println(encoding.hex.Encode(Encode(Test2{})))
+    // a nested message is length-delimited
+    println(encoding.hex.Encode(Encode(Nested{Sub: Test1{A: 150}})))
+    // double, float, bool
+    println(encoding.hex.Encode(Encode(Types{F: 1.0})))
+    println(encoding.hex.Encode(Encode(Types{G: 1.0})))
+    println(encoding.hex.Encode(Encode(Types{B: true})))
+    // sint64 zigzag: -1 is 01, 1 is 02
+    println(encoding.hex.Encode(Encode(Types{S: -1})))
+    println(encoding.hex.Encode(Encode(Types{S: 1})))
+    // fixed32 and fixed64
+    println(encoding.hex.Encode(Encode(Types{X: 1})))
+    println(encoding.hex.Encode(Encode(Types{Y: 1})))
+    // repeated: one tag per element (unpacked)
+    println(encoding.hex.Encode(Encode(Reps{Ints: [3, 2, 1]})))
+    // a map entry is the message {1: key, 2: value}
+    println(encoding.hex.Encode(Encode(Reps{M: map[string]int32{"a": 1}})))
+    // bytes are length-delimited
+    println(encoding.hex.Encode(Encode(Reps{Data: [0xde, 0xad]})))
+    // an enum travels as its integer value
+    println(encoding.hex.Encode(Encode(Painted{C: Color.Blue})))
+    // Output:
+    // 089601
+    // 089601120774657374696e67
+    // 08ffffffffffffffffff01
+    //
+    // 0a03089601
+    // 09000000000000f03f
+    // 150000803f
+    // 1801
+    // 2001
+    // 2002
+    // 2d01000000
+    // 310100000000000000
+    // 080308020801
+    // 22050a01611001
+    // 2a02dead
+    // 0802
+}
+
+func ExampleDecode() {
+    // Decoding the docs' example; unknown fields (48 05, number 9) are
+    // skipped.
+    try {
+        var a = Decode<Test2>(encoding.hex.Decode("089601120774657374696e67")?)?
+        println(a.A, a.B)
+        var b = Decode<Test1>(encoding.hex.Decode("0896014805")?)?
+        println(b.A)
+        // a packed repeated field is accepted on decode
+        var c = Decode<Reps>(encoding.hex.Decode("0a03030201")?)?
+        println(c.Ints)
+        var d = Decode<Reps>(encoding.hex.Decode("22050a01611001")?)?
+        println(d.M["a"])
+        // a nested message and a negative value
+        var e = Decode<Nested>(encoding.hex.Decode("0a03089601")?)?
+        println(e.Sub.A)
+        var f = Decode<Test1>(encoding.hex.Decode("08ffffffffffffffffff01")?)?
+        println(f.A)
+    } catch err {
+        println("error:", err.Message())
+    }
+    // Output:
+    // 150 testing
+    // 150
+    // [3 2 1]
+    // 1
+    // 150
+    // -1
+}
+
+func ExampleRoundTrip() {
+    var v = Reps{
+        Ints: [1, 2, 3, -4],
+        Names: ["alpha", "béta"],
+        Subs: [Test1{A: 7}, Test1{A: 1 << 30}],
+        M: map[string]int32{"x": 10, "y": -2},
+        Data: [0, 1, 254, 255],
+    }
+    try {
+        var w = Decode<Reps>(Encode(v))?
+        println(w.Ints)
+        println(w.Names)
+        println(len(w.Subs), w.Subs[0].A, w.Subs[1].A)
+        println(w.M["x"], w.M["y"])
+        println(w.Data)
+    } catch err {
+        println("error:", err.Message())
+    }
+    // Output:
+    // [1 2 3 -4]
+    // [alpha béta]
+    // 2 7 1073741824
+    // 10 -2
+    // [0 1 254 255]
+}
+
+func ExampleErrors() {
+    try {
+        var _ = Decode<Test1>(encoding.hex.Decode("08")?)?  // varint cut
+        println("no error")
+    } catch err {
+        println(err.Message())
+    }
+    try {
+        var _ = Decode<Test1>(encoding.hex.Decode("0d01020304")?)?  // string wt for an int field
+        println("no error")
+    } catch err {
+        println(err.Message())
+    }
+    try {
+        var _ = Decode<Test1>(encoding.hex.Decode("0001")?)?  // field number 0
+        println("no error")
+    } catch err {
+        println(err.Message())
+    }
+    // Output:
+    // protobuf: unexpected end of data in a varint
+    // protobuf: an integer field has wire type 0
+    // protobuf: field number 0
+}

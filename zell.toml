@@ -1,0 +1,7 @@
+[package]
+name = "protobuf"
+version = "1.0.0"
+namespace = "protobuf"
+
+license = "MIT"
+description = "Protocol Buffers for Zell: wire format and Encode/Decode of structs through compile-time reflection"
